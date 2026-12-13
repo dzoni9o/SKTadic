@@ -35,7 +35,7 @@
 .tr-mode{display:inline-flex;gap:4px;padding:4px;border-radius:10px;background:var(--surface);border:.5px solid var(--border);margin-bottom:1rem}
 .tr-mode button{border:none;background:transparent;color:var(--muted);font-family:'Nunito',sans-serif;font-size:13px;font-weight:800;padding:7px 16px;border-radius:7px;cursor:pointer;transition:all .18s}
 .tr-mode button.on{background:var(--accent);color:#fff}
-.tr-fg.tr-fg-player{grid-template-columns:1fr 1fr 1fr auto}
+.tr-fg.tr-fg-player{grid-template-columns:2fr 1fr auto}
 .tr-fg input[type=text]{height:40px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--light);padding:0 10px;font-family:'Nunito',sans-serif;font-size:13px;font-weight:600;outline:none;transition:border .2s}
 
 /* ── Player search results ────────────────────────────── */
@@ -206,7 +206,7 @@ var S={
   mode:'tournaments', // 'tournaments' | 'players'
   fed:'SRB', sel:'0', from:'', to:'',
   // pretraga igrača
-  pFirst:'', pLast:'', pFed:'',
+  pQuery:'', pFed:'',
   pHits:[], pSearched:false, pLoading:false,
   tournaments:[], searched:false, loading:false, err:'',
   tnr:null,           // current TournamentListItem
@@ -388,8 +388,7 @@ function textField(label,value,placeholder,onInput,onEnter){
 function renderPlayerSearch(){
   var fc=ce('div','tr-filters');
   var fg=ce('div','tr-fg tr-fg-player');
-  fg.appendChild(textField('Ime',S.pFirst,'npr. Ivan',function(v){S.pFirst=v;},doPlayerSearch));
-  fg.appendChild(textField('Prezime',S.pLast,'npr. Rakić',function(v){S.pLast=v;},doPlayerSearch));
+  fg.appendChild(textField('Ime i prezime',S.pQuery,'npr. Milanović Konstantin',function(v){S.pQuery=v;},doPlayerSearch));
 
   var lc=ce('label');lc.appendChild(txt(ce('span'),'Zemlja igrača'));
   var sc=ce('select');
@@ -414,7 +413,7 @@ function renderPlayerSearch(){
 
   if(S.pHits.length===0){
     var em=ce('div','tr-empty');
-    em.innerHTML='<h3>Nema rezultata</h3><p>Proveri ime i prezime. Probaj bez kvačica (Rakic umesto Rakić) ili samo sa prezimenom.</p>';
+    em.innerHTML='<h3>Nema rezultata</h3><p>Proveri kako je ime napisano. Probaj samo sa prezimenom, ili bez kvačica (Milanovic umesto Milanović).</p>';
     $app.appendChild(em);return;
   }
 
@@ -458,16 +457,37 @@ function renderPlayerSearch(){
   });
 }
 
+// Redosled nije bitan: "Milanović Konstantin" i "Konstantin Milanović" daju isto.
+// Probamo i prvu i poslednju reč kao prezime, pa spajamo rezultate.
+function playerQueries(q){
+  var w=q.trim().split(/\s+/).filter(Boolean);
+  if(w.length===1)return [{last:w[0],first:''}];
+  var a={last:w[0],first:w.slice(1).join(' ')};
+  var b={last:w[w.length-1],first:w.slice(0,-1).join(' ')};
+  return [a,b];
+}
+
 async function doPlayerSearch(){
-  var last=S.pLast.trim(),first=S.pFirst.trim();
-  if(last.length<2){S.err='Unesi prezime (najmanje 2 slova).';render();return;}
+  var q=S.pQuery.trim();
+  if(q.replace(/\s+/g,'').length<2){S.err='Unesi ime i prezime (ili bar prezime).';render();return;}
   S.pLoading=true;S.err='';S.pSearched=true;render();
-  try{
-    var p=new URLSearchParams({last:last});
-    if(first)p.set('first',first);
+  var lastErr=null;
+  var results=await Promise.all(playerQueries(q).map(function(x){
+    var p=new URLSearchParams({last:x.last});
+    if(x.first)p.set('first',x.first);
     if(S.pFed)p.set('fed',S.pFed);
-    S.pHits=await api('/api/v1/players/search?'+p);
-  }catch(e){S.err=e.message;S.pHits=[];}
+    return api('/api/v1/players/search?'+p).catch(function(e){lastErr=e;return null;});
+  }));
+  var seen={},hits=[];
+  results.forEach(function(list){
+    (list||[]).forEach(function(h){
+      var k=h.tournamentId+'|'+h.snr;
+      if(!seen[k]){seen[k]=1;hits.push(h);}
+    });
+  });
+  hits.sort(function(a,b){return (b.endDate||'').localeCompare(a.endDate||'');});
+  S.pHits=hits;
+  if(!hits.length&&results.every(function(r){return r===null;})&&lastErr)S.err=lastErr.message;
   S.pLoading=false;render();
 }
 
