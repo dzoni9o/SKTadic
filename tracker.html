@@ -117,6 +117,20 @@
 .tr-spin{width:20px;height:20px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:trSpin 1s linear infinite;flex-shrink:0}
 @keyframes trSpin{to{transform:rotate(360deg)}}
 
+/* ── Uživo: automatsko osvežavanje ────────────────────── */
+.tr-live{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;font-size:12px;font-weight:700;color:var(--muted);margin:-.2rem 0 1rem}
+.tr-live-dot{width:8px;height:8px;border-radius:50%;background:#2e7d32;box-shadow:0 0 0 0 rgba(46,125,50,.5);animation:trPulse 2s infinite;flex-shrink:0}
+.tr-live.off .tr-live-dot{background:var(--muted);animation:none}
+@keyframes trPulse{0%{box-shadow:0 0 0 0 rgba(46,125,50,.5)}70%{box-shadow:0 0 0 7px rgba(46,125,50,0)}100%{box-shadow:0 0 0 0 rgba(46,125,50,0)}}
+.tr-refresh{border:.5px solid var(--border);background:var(--surface);color:var(--light);font-family:'Nunito',sans-serif;font-size:12px;font-weight:800;padding:5px 12px;border-radius:7px;cursor:pointer}
+.tr-refresh:hover{border-color:var(--accent);color:var(--accent)}
+.tr-refresh:disabled{opacity:.5;cursor:default}
+.tr-newround{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(201,168,76,.12);border:1px solid var(--accent);border-radius:10px;padding:10px 14px;margin-bottom:1rem;font-size:14px;font-weight:800;color:var(--light)}
+.tr-newround button{background:var(--accent);color:#fff;border:none;border-radius:7px;padding:7px 14px;font-family:'Nunito',sans-serif;font-weight:800;font-size:13px;cursor:pointer;white-space:nowrap}
+.tr-prow.flash{animation:trFlash 4s ease-out}
+@keyframes trFlash{0%,30%{background:rgba(201,168,76,.35);border-color:var(--accent)}100%{background:var(--surface)}}
+@media(prefers-reduced-motion:reduce){.tr-live-dot,.tr-prow.flash{animation:none}.tr-prow.flash{background:rgba(201,168,76,.2)}}
+
 /* ── Section subtitle ─────────────────────────────────── */
 .tr-sub{font-size:12px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin:1.2rem 0 .6rem}
 
@@ -210,6 +224,8 @@ var S={
   // pretraga igrača
   pQuery:'', pFed:'',
   pHits:[], pSearched:false, pLoading:false,
+  // uživo osvežavanje
+  lastUpdated:0, refreshing:false, flash:{}, newRound:0,
   tournaments:[], searched:false, loading:false, err:'',
   tnr:null,           // current TournamentListItem
   detail:null,        // TournamentDetail
@@ -524,12 +540,13 @@ function openTournament(item,opts){
   S.view='tournament';S.tnr=item;S.detail=null;
   S.tab=opts.tab==='players'?'players':'r'+startRound;S.round=startRound;S.roundData=null;S.err='';
   S.playerList=null;S.snrByName={};
+  S.lastUpdated=0;S.flash={};S.newRound=0;
   if(!opts.noPush)syncUrl(true);
   render();
   var fed=(item.country||S.fed);
   api('/api/v1/tournaments/'+item.id+'?fed='+fed).then(function(d){
     if(!S.tnr||S.tnr.id!==item.id)return;
-    S.detail=d;
+    S.detail=d;S.lastUpdated=Date.now();
     var rds=Math.max(d.rounds||0,item.rounds||0);
     if(S.round>rds&&rds>0){S.round=1;if(S.tab!=='players')S.tab='r1';}
     render();
@@ -610,6 +627,83 @@ function shareButton(title){
 
 window.addEventListener('popstate',routeFromUrl);
 
+// ── Uživo: rezultati i nova uparivanja stižu sami ────────────────────────────
+var LIVE_EVERY=60; // sekundi
+
+function isFinished(){
+  var d=S.detail&&S.detail.dateTo;
+  if(!d)return false;
+  var yesterday=new Date(Date.now()-36*3600e3).toISOString().slice(0,10);
+  return d<yesterday;
+}
+
+function agoText(){
+  if(!S.lastUpdated)return '';
+  var sec=Math.max(0,Math.round((Date.now()-S.lastUpdated)/1000));
+  if(sec<5)return 'upravo ažurirano';
+  if(sec<60)return 'ažurirano pre '+sec+' s';
+  return 'ažurirano pre '+Math.round(sec/60)+' min';
+}
+
+function liveBar(){
+  var finished=isFinished();
+  var bar=ce('div','tr-live'+(finished?' off':''));
+  bar.appendChild(ce('span','tr-live-dot'));
+  var label=ce('span');label.id='trLiveLabel';
+  label.textContent=(finished?'Turnir je završen':'Uživo · osvežava se samo')+(S.lastUpdated?' · '+agoText():'');
+  bar.appendChild(label);
+  var b=ce('button','tr-refresh');b.textContent=S.refreshing?'Osvežavam...':'↻ Osveži';
+  b.disabled=S.refreshing;b.onclick=function(){liveRefresh(true);};
+  bar.appendChild(b);
+  return bar;
+}
+
+function resultKey(p){return [p.whiteName,p.blackName,p.result||''].join('|');}
+
+async function liveRefresh(manual){
+  if(S.refreshing||S.view!=='tournament'||!S.tnr||!S.detail)return;
+  var item=S.tnr,fed=item.country||S.fed,rd=S.round,tab=S.tab;
+  S.refreshing=true;if(manual)render();
+  try{
+    var reqs=[api('/api/v1/tournaments/'+item.id+'?fed='+fed)];
+    if(tab!=='players')reqs.push(api('/api/v1/tournaments/'+item.id+'/rounds/'+rd+'?fed='+fed));
+    var res=await Promise.all(reqs);
+    if(!S.tnr||S.tnr.id!==item.id)return;
+    var d=res[0],old=S.detail;
+    // Novo kolo upareno?
+    if(d.currentRound>(old.currentRound||0)&&d.currentRound!==S.round)S.newRound=d.currentRound;
+    d.rounds=Math.max(d.rounds||0,old.rounds||0);
+    S.detail=d;
+    // Promenjeni rezultati / parovi u kolu koje gledaš
+    var data=res[1];
+    if(data&&S.round===rd&&S.tab===tab){
+      var before={};
+      ((S.roundData&&S.roundData.pairings)||[]).forEach(function(p){before[p.board]=resultKey(p);});
+      var flash={};
+      data.pairings.forEach(function(p){if(S.roundData&&before[p.board]!==resultKey(p))flash[p.board]=true;});
+      S.roundData=data;S.flash=flash;
+      if(Object.keys(flash).length)setTimeout(function(){S.flash={};},4500);
+    }
+    S.lastUpdated=Date.now();S.err='';
+  }catch(e){
+    if(manual)S.err=e.message;
+  }finally{
+    S.refreshing=false;
+    if(S.view==='tournament')render();
+  }
+}
+
+setInterval(function(){
+  var label=document.getElementById('trLiveLabel');
+  if(label&&S.lastUpdated)label.textContent=(isFinished()?'Turnir je završen':'Uživo · osvežava se samo')+' · '+agoText();
+  if(document.hidden||S.view!=='tournament'||!S.detail||S.refreshing||isFinished())return;
+  if(S.lastUpdated&&Date.now()-S.lastUpdated>=LIVE_EVERY*1000)liveRefresh(false);
+},1000);
+
+document.addEventListener('visibilitychange',function(){
+  if(!document.hidden&&S.view==='tournament'&&S.detail&&!isFinished()&&Date.now()-S.lastUpdated>=15000)liveRefresh(false);
+});
+
 function renderTournament(){
   var item=S.tnr||{};
   var detail=S.detail;
@@ -663,6 +757,15 @@ function renderTournament(){
   }
   $app.appendChild(rs);
 
+  if(S.newRound&&S.newRound!==S.round){
+    var nb=ce('div','tr-newround');
+    nb.appendChild(txt(ce('span'),'🔔 Upareno je kolo '+S.newRound));
+    var go=ce('button');go.textContent='Otvori';
+    go.onclick=function(){var rd=S.newRound;S.newRound=0;S.tab='r'+rd;S.round=rd;S.roundData=null;S.err='';syncUrl(false);render();loadRound(rd);};
+    nb.appendChild(go);$app.appendChild(nb);
+  }
+  if(S.tab!=='players')$app.appendChild(liveBar());
+
   if(S.tab==='players'){
     renderPlayerList();
   } else {
@@ -692,7 +795,7 @@ function renderRoundView(rdsTotal){
 
   var pl=ce('div','tr-plist');
   rd.pairings.forEach(function(p){
-    var row=ce('div','tr-prow');
+    var row=ce('div','tr-prow'+(S.flash[p.board]?' flash':''));
     txt(row.appendChild(ce('div','tr-bno')),p.board);
 
     // Resolve SNR: use whiteNo if non-zero, else lookup by name
@@ -750,7 +853,7 @@ function loadRound(rd){
   var item=S.tnr;
   var fed=(item&&item.country)||S.fed;
   api('/api/v1/tournaments/'+item.id+'/rounds/'+rd+'?fed='+fed).then(function(data){
-    if(S.round===rd){S.roundData=data;S.roundLoading=false;render();}
+    if(S.round===rd){S.roundData=data;S.roundLoading=false;S.lastUpdated=Date.now();render();}
   }).catch(function(e){
     if(S.round===rd){S.err=e.message;S.roundLoading=false;render();}
   });
