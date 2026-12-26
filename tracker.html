@@ -51,6 +51,8 @@
 /* ── Back button ──────────────────────────────────────── */
 .tr-back{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:var(--muted);cursor:pointer;border:.5px solid var(--border);background:var(--surface);padding:7px 14px;border-radius:8px;margin-bottom:1rem;font-family:'Nunito',sans-serif;transition:all .2s}
 .tr-back:hover{border-color:var(--accent);color:var(--accent)}
+.tr-share{display:inline-flex;align-items:center;gap:6px;margin-top:.8rem;font-size:13px;font-weight:800;color:var(--accent);cursor:pointer;border:1px solid var(--accent);background:transparent;padding:7px 14px;border-radius:8px;font-family:'Nunito',sans-serif;transition:all .2s}
+.tr-share:hover{background:var(--accent);color:#fff}
 
 /* ── Detail card (tournament header / player header) ──── */
 .tr-dcard{background:var(--surface);border-radius:16px;padding:1.4rem 1.6rem;border:.5px solid var(--border);margin-bottom:1rem;box-shadow:var(--shadow)}
@@ -291,7 +293,7 @@ function renderModeSwitch(){
   var sw=ce('div','tr-mode');
   [['tournaments','♜ Turniri'],['players','♟ Igrač']].forEach(function(m){
     var b=ce('button',S.mode===m[0]?'on':'');b.textContent=m[1];
-    b.onclick=function(){if(S.mode===m[0])return;S.mode=m[0];S.err='';render();};
+    b.onclick=function(){if(S.mode===m[0])return;S.mode=m[0];S.err='';syncUrl(false);render();};
     sw.appendChild(b);
   });
   $app.appendChild(sw);
@@ -515,21 +517,98 @@ async function doSearch(){
 // ════════════════════════════════════════════════════════════════════════════
 // VIEW 2 — Turnir (kola + parovi + lista igrača)
 // ════════════════════════════════════════════════════════════════════════════
-function openTournament(item){
+// opts: {round:N, tab:'players', noPush:true}
+function openTournament(item,opts){
+  opts=opts||{};
+  var startRound=opts.round>0?opts.round:1;
   S.view='tournament';S.tnr=item;S.detail=null;
-  S.tab='r1';S.round=1;S.roundData=null;S.err='';
+  S.tab=opts.tab==='players'?'players':'r'+startRound;S.round=startRound;S.roundData=null;S.err='';
   S.playerList=null;S.snrByName={};
+  if(!opts.noPush)syncUrl(true);
   render();
   var fed=(item.country||S.fed);
   api('/api/v1/tournaments/'+item.id+'?fed='+fed).then(function(d){
+    if(!S.tnr||S.tnr.id!==item.id)return;
     S.detail=d;
     var rds=Math.max(d.rounds||0,item.rounds||0);
+    if(S.round>rds&&rds>0){S.round=1;if(S.tab!=='players')S.tab='r1';}
     render();
-    if(rds>0)loadRound(1);
-    // Start loading player list in background for name→SNR lookup
-    loadPlayerList(false);
+    if(S.tab==='players')loadPlayerList(true);
+    else{
+      if(rds>0)loadRound(S.round);
+      // Start loading player list in background for name→SNR lookup
+      loadPlayerList(false);
+    }
   }).catch(function(e){S.err=e.message;render();});
 }
+
+// ── Link za deljenje: svaki turnir / kolo / igrač ima svoju adresu ─────────────
+function urlParams(){
+  var p=new URLSearchParams();
+  if(S.view==='list'){
+    if(S.mode==='players')p.set('pretraga','igrac');
+    return p;
+  }
+  if(!S.tnr)return p;
+  p.set('turnir',S.tnr.id);
+  var fed=S.tnr.country||S.fed;
+  if(fed&&fed!=='SRB')p.set('fed',fed);
+  if(S.view==='player')p.set('igrac',S.playerSnr);
+  else if(S.tab==='players')p.set('tab','igraci');
+  else if(S.round>1)p.set('kolo',S.round);
+  return p;
+}
+
+function syncUrl(push){
+  var qs=urlParams().toString();
+  var url=location.pathname+(qs?'?'+qs:'');
+  if(url===location.pathname+location.search)return;
+  history[push?'pushState':'replaceState'](null,'',url);
+}
+
+function routeFromUrl(){
+  var q=new URLSearchParams(location.search);
+  var id=q.get('turnir');
+  if(!id||!/^\d+$/.test(id)){
+    S.view='list';S.err='';
+    if(q.get('pretraga')==='igrac')S.mode='players';
+    render();return;
+  }
+  var fed=(q.get('fed')||'SRB').toUpperCase();
+  var snr=parseInt(q.get('igrac'),10)||0;
+  var round=parseInt(q.get('kolo'),10)||1;
+  var tab=q.get('tab')==='igraci'?'players':'';
+
+  var same=S.tnr&&S.tnr.id===id&&S.detail;
+  if(same&&!snr){
+    S.view='tournament';S.err='';
+    if(tab==='players'){S.tab='players';render();if(!S.playerList&&!S.playerListLoading)loadPlayerList(true);}
+    else if(S.tab!=='r'+round||!S.roundData){S.tab='r'+round;S.round=round;S.roundData=null;render();loadRound(round);}
+    else render();
+    return;
+  }
+  if(!same)openTournament({id:id,name:'',dateFrom:'',dateTo:'',city:'',country:fed,rounds:0,players:0},{round:round,tab:tab,noPush:true});
+  if(snr)openPlayer(snr,{noPush:true});
+}
+
+function shareButton(title){
+  var b=ce('button','tr-share');
+  b.textContent='🔗 Podeli link';
+  b.onclick=function(){
+    var url=location.href;
+    if(navigator.share){
+      navigator.share({title:title,url:url}).catch(function(){});
+      return;
+    }
+    var done=function(){b.textContent='✓ Link kopiran';setTimeout(function(){b.textContent='🔗 Podeli link';},2000);};
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(url).then(done,function(){prompt('Kopiraj link:',url);});
+    }else prompt('Kopiraj link:',url);
+  };
+  return b;
+}
+
+window.addEventListener('popstate',routeFromUrl);
 
 function renderTournament(){
   var item=S.tnr||{};
@@ -539,7 +618,7 @@ function renderTournament(){
 
   var back=ce('button','tr-back');
   back.innerHTML='← Pretraga';
-  back.onclick=function(){S.view='list';S.err='';render();};
+  back.onclick=function(){S.view='list';S.err='';syncUrl(true);render();};
   $app.appendChild(back);
 
   var dc=ce('div','tr-dcard');
@@ -552,7 +631,9 @@ function renderTournament(){
   if(detail&&detail.lastUpdate)dm.appendChild(pill('🕐 '+detail.lastUpdate));
   if(rdsTotal)dm.appendChild(pill(rdsTotal+' kola'));
   if(item.players)dm.appendChild(pill(item.players+' igrača'));
-  dc.appendChild(dm);$app.appendChild(dc);
+  dc.appendChild(dm);
+  dc.appendChild(shareButton(name));
+  $app.appendChild(dc);
 
   if(S.err)$app.appendChild(errBox(S.err));
 
@@ -565,7 +646,7 @@ function renderTournament(){
   var ptab=ce('button','tr-rb players-tab'+(S.tab==='players'?' on':''));
   ptab.textContent='♟ Igrači';
   ptab.onclick=function(){
-    S.tab='players';S.err='';render();
+    S.tab='players';S.err='';syncUrl(false);render();
     if(!S.playerList&&!S.playerListLoading)loadPlayerList(true);
   };
   rs.appendChild(ptab);
@@ -576,7 +657,7 @@ function renderTournament(){
     rb.textContent='Kolo '+r;
     rb.onclick=(function(rd){return function(){
       if(S.tab==='r'+rd)return;
-      S.tab='r'+rd;S.round=rd;S.roundData=null;S.err='';render();loadRound(rd);
+      S.tab='r'+rd;S.round=rd;S.roundData=null;S.err='';syncUrl(false);render();loadRound(rd);
     };})(r);
     rs.appendChild(rb);
   }
@@ -697,8 +778,9 @@ function loadPlayerList(andRender){
 // ════════════════════════════════════════════════════════════════════════════
 // VIEW 3 — Kartica igrača
 // ════════════════════════════════════════════════════════════════════════════
-function openPlayer(snr){
+function openPlayer(snr,opts){
   S.view='player';S.playerSnr=snr;S.player=null;S.err='';
+  if(!(opts&&opts.noPush))syncUrl(true);
   render();
   var item=S.tnr;
   var fed=(item&&item.country)||S.fed;
@@ -715,7 +797,7 @@ function openPlayer(snr){
 function renderPlayer(){
   var back=ce('button','tr-back');
   back.innerHTML='← Turnir';
-  back.onclick=function(){S.view='tournament';S.err='';render();};
+  back.onclick=function(){S.view='tournament';S.err='';syncUrl(true);render();};
   $app.appendChild(back);
 
   if(S.err)$app.appendChild(errBox(S.err));
@@ -737,6 +819,7 @@ function renderPlayer(){
   if(c.rank>0)dm.appendChild(pill('Plasman '+c.rank));
   dm.appendChild(pill(c.points+' poena'));
   dc.appendChild(dm);
+  dc.appendChild(shareButton(c.name+' — '+(c.tournamentName||'turnir')));
 
   var stats=ce('div','tr-stats');
   stats.innerHTML=
@@ -791,7 +874,7 @@ function esc(s){
   return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
-render();
+routeFromUrl();
 })();
 </script>
 </body>
