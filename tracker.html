@@ -125,6 +125,8 @@
 .tr-refresh{border:.5px solid var(--border);background:var(--surface);color:var(--light);font-family:'Nunito',sans-serif;font-size:12px;font-weight:800;padding:5px 12px;border-radius:7px;cursor:pointer}
 .tr-refresh:hover{border-color:var(--accent);color:var(--accent)}
 .tr-refresh:disabled{opacity:.5;cursor:default}
+.tr-refresh.notify-on{border-color:var(--accent);color:var(--accent);background:rgba(201,168,76,.1)}
+.tr-notify-note{flex-basis:100%;font-size:11px;font-weight:600;color:var(--muted)}
 .tr-newround{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(201,168,76,.12);border:1px solid var(--accent);border-radius:10px;padding:10px 14px;margin-bottom:1rem;font-size:14px;font-weight:800;color:var(--light)}
 .tr-newround button{background:var(--accent);color:#fff;border:none;border-radius:7px;padding:7px 14px;font-family:'Nunito',sans-serif;font-weight:800;font-size:13px;cursor:pointer;white-space:nowrap}
 .tr-prow.flash{animation:trFlash 4s ease-out}
@@ -655,6 +657,7 @@ function liveBar(){
   var b=ce('button','tr-refresh');b.textContent=S.refreshing?'Osvežavam...':'↻ Osveži';
   b.disabled=S.refreshing;b.onclick=function(){liveRefresh(true);};
   bar.appendChild(b);
+  if(!finished)notifyControls(bar);
   return bar;
 }
 
@@ -671,7 +674,10 @@ async function liveRefresh(manual){
     if(!S.tnr||S.tnr.id!==item.id)return;
     var d=res[0],old=S.detail;
     // Novo kolo upareno?
-    if(d.currentRound>(old.currentRound||0)&&d.currentRound!==S.round)S.newRound=d.currentRound;
+    if(d.currentRound>(old.currentRound||0)){
+      if(d.currentRound!==S.round)S.newRound=d.currentRound;
+      notifyNewRound(item,d,d.currentRound);
+    }
     d.rounds=Math.max(d.rounds||0,old.rounds||0);
     S.detail=d;
     // Promenjeni rezultati / parovi u kolu koje gledaš
@@ -680,7 +686,11 @@ async function liveRefresh(manual){
       var before={};
       ((S.roundData&&S.roundData.pairings)||[]).forEach(function(p){before[p.board]=resultKey(p);});
       var flash={};
-      data.pairings.forEach(function(p){if(S.roundData&&before[p.board]!==resultKey(p))flash[p.board]=true;});
+      var changed=[];
+      data.pairings.forEach(function(p){
+        if(S.roundData&&before[p.board]!==resultKey(p)){flash[p.board]=true;if(p.result)changed.push(p);}
+      });
+      if(changed.length)notifyResults(item,d,rd,changed);
       S.roundData=data;S.flash=flash;
       if(Object.keys(flash).length)setTimeout(function(){S.flash={};},4500);
     }
@@ -693,10 +703,91 @@ async function liveRefresh(manual){
   }
 }
 
+// ── Obaveštenja pregledača ───────────────────────────────────────────────────
+var NOTIFY_KEY='trNotify';
+var swReg=null;
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js').then(function(r){swReg=r;}).catch(function(){});
+}
+function notifySupported(){return 'Notification' in window;}
+function notifyActive(){
+  return notifySupported()&&Notification.permission==='granted'&&localStorage.getItem(NOTIFY_KEY)==='1';
+}
+
+function notifyControls(bar){
+  if(!notifySupported()){
+    bar.appendChild(txt(ce('span','tr-notify-note'),'Ovaj pregledač ne podržava obaveštenja (na iPhone-u: dodaj sajt na početni ekran).'));
+    return;
+  }
+  var perm=Notification.permission;
+  var nb=ce('button','tr-refresh'+(notifyActive()?' notify-on':''));
+  if(perm==='denied'){
+    bar.appendChild(txt(ce('span','tr-notify-note'),'🔕 Obaveštenja su blokirana u podešavanjima pregledača za ovaj sajt.'));
+    return;
+  }
+  nb.textContent=notifyActive()?'🔔 Obaveštenja uključena':'🔔 Uključi obaveštenja';
+  nb.onclick=function(){
+    if(notifyActive()){localStorage.setItem(NOTIFY_KEY,'0');render();return;}
+    Notification.requestPermission().then(function(p){
+      if(p==='granted'){
+        localStorage.setItem(NOTIFY_KEY,'1');
+        showNotice('🔔 Obaveštenja su uključena','Javiću svaki novi rezultat i novo kolo dok je stranica otvorena.',location.href,'tr-on');
+      }
+      render();
+    });
+  };
+  bar.appendChild(nb);
+  if(notifyActive())bar.appendChild(txt(ce('span','tr-notify-note'),'Stižu dok je stranica otvorena (i u pozadini). Kad se telefon zaključa, mogu da kasne ili stanu.'));
+}
+
+function showNotice(title,body,url,tag){
+  if(!notifyActive())return;
+  var opts={body:body,tag:tag,icon:'favicon.svg',badge:'favicon.svg',data:{url:url},renotify:true};
+  var reg=swReg;
+  var viaSw=function(r){return r&&r.showNotification?r.showNotification(title,opts):Promise.reject();};
+  var fallback=function(){try{new Notification(title,opts);}catch(e){}};
+  if(reg)viaSw(reg).catch(fallback);
+  else if('serviceWorker' in navigator)navigator.serviceWorker.getRegistration().then(viaSw).catch(fallback);
+  else fallback();
+}
+
+function shouldNotify(){return document.hidden||!document.hasFocus();}
+
+function tournamentUrl(item,round){
+  var p=new URLSearchParams({turnir:item.id});
+  var fed=item.country||S.fed;if(fed&&fed!=='SRB')p.set('fed',fed);
+  if(round>1)p.set('kolo',round);
+  return location.pathname+'?'+p;
+}
+
+function shortName(item,d){
+  var n=(d&&d.name)||item.name||('Turnir '+item.id);
+  return n.length>60?n.slice(0,57)+'…':n;
+}
+
+function notifyNewRound(item,d,round){
+  if(!shouldNotify())return;
+  showNotice('🔔 Upareno kolo '+round,shortName(item,d),tournamentUrl(item,round),'tr-round-'+item.id+'-'+round);
+}
+
+function notifyResults(item,d,round,changed){
+  if(!shouldNotify())return;
+  var url=tournamentUrl(item,round),name=shortName(item,d);
+  if(changed.length>3){
+    showNotice('♟ '+changed.length+' novih rezultata · kolo '+round,name,url,'tr-res-'+item.id+'-'+round);
+    return;
+  }
+  changed.forEach(function(p){
+    showNotice('♟ Kolo '+round+' · tabla '+p.board,
+      (p.whiteName||'?')+' – '+(p.blackName||'?')+'   '+resLbl(p.result)+'\n'+name,
+      url,'tr-res-'+item.id+'-'+round+'-'+p.board);
+  });
+}
+
 setInterval(function(){
   var label=document.getElementById('trLiveLabel');
   if(label&&S.lastUpdated)label.textContent=(isFinished()?'Turnir je završen':'Uživo · osvežava se samo')+' · '+agoText();
-  if(document.hidden||S.view!=='tournament'||!S.detail||S.refreshing||isFinished())return;
+  if((document.hidden&&!notifyActive())||S.view!=='tournament'||!S.detail||S.refreshing||isFinished())return;
   if(S.lastUpdated&&Date.now()-S.lastUpdated>=LIVE_EVERY*1000)liveRefresh(false);
 },1000);
 
